@@ -8700,8 +8700,46 @@ class GatewayRunner:
                             "Session hygiene auto-compress failed: %s", e
                         )
 
-        # First-message onboarding -- only on the very first interaction ever
-        if not history and not self.session_store.has_any_sessions():
+        # First-message onboarding -- only on the very first interaction ever.
+        #
+        # Guard against a dangerous false-positive: after gateway/session-store
+        # damage or restart recovery, ``history`` can be empty and the lightweight
+        # session index can report no sessions even though this Hermes home has
+        # durable context in state.db or memories. In that case the onboarding
+        # note makes the agent ignore short follow-up approvals like "yes starte".
+        # Treat any durable messages or memories as proof this is NOT first use.
+        _has_durable_context = False
+        try:
+            _has_durable_context = bool(self.session_store.has_any_sessions())
+        except Exception:
+            _has_durable_context = False
+        if not _has_durable_context:
+            try:
+                _home = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
+                _state_db = _home / "state.db"
+                if _state_db.exists() and _state_db.stat().st_size > 0:
+                    try:
+                        _conn = sqlite3.connect(f"file:{_state_db}?mode=ro", uri=True)
+                        try:
+                            _row = _conn.execute("select count(*) from messages limit 1").fetchone()
+                            _has_durable_context = bool(_row and int(_row[0] or 0) > 0)
+                        finally:
+                            _conn.close()
+                    except Exception:
+                        # A corrupt/unreadable state DB must not make us assume
+                        # first use; fall through to memories as another signal.
+                        pass
+                if not _has_durable_context:
+                    for _mem in (_home / "memories" / "USER.md", _home / "memories" / "MEMORY.md"):
+                        if _mem.exists() and _mem.stat().st_size > 0:
+                            _has_durable_context = True
+                            break
+            except Exception:
+                # Fail closed for established homes: no onboarding unless we are
+                # truly confident there is no durable context anywhere.
+                _has_durable_context = True
+
+        if not history and not _has_durable_context:
             context_prompt += (
                 "\n\n[System note: This is the user's very first message ever. "
                 "Briefly introduce yourself and mention that /help shows available commands. "

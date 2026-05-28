@@ -108,24 +108,38 @@ def _should_skip_backup_file(abs_path: Path, rel_path: Path, out_path: Path) -> 
 def _safe_copy_db(src: Path, dst: Path) -> bool:
     """Copy a SQLite database safely using the backup() API.
 
-    Handles WAL mode — produces a consistent snapshot even while
-    the DB is being written to.  Falls back to raw copy on failure.
+    Handles WAL mode and validates the copy before returning success.  Do not
+    fall back to a raw file copy: copying an active WAL database can create a
+    non-restorable snapshot that later breaks session_search/context recovery.
     """
     try:
-        conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
-        backup_conn = sqlite3.connect(str(dst))
-        conn.backup(backup_conn)
-        backup_conn.close()
-        conn.close()
+        dst.unlink(missing_ok=True)
+        conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=30)
+        try:
+            # Pull any available WAL frames through SQLite before backup; if the
+            # source is busy, backup() still produces a transactionally consistent
+            # copy, so checkpoint failure is logged but not fatal.
+            try:
+                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            except sqlite3.DatabaseError as checkpoint_exc:
+                logger.debug("SQLite checkpoint before backup skipped for %s: %s", src, checkpoint_exc)
+            backup_conn = sqlite3.connect(str(dst), timeout=30)
+            try:
+                conn.backup(backup_conn)
+                quick = backup_conn.execute("PRAGMA quick_check").fetchone()[0]
+                if quick != "ok":
+                    logger.error("SQLite backup validation failed for %s: quick_check=%s", src, quick)
+                    dst.unlink(missing_ok=True)
+                    return False
+            finally:
+                backup_conn.close()
+        finally:
+            conn.close()
         return True
     except Exception as exc:
-        logger.warning("SQLite safe copy failed for %s: %s", src, exc)
-        try:
-            shutil.copy2(src, dst)
-            return True
-        except Exception as exc2:
-            logger.error("Raw copy also failed for %s: %s", src, exc2)
-            return False
+        logger.error("SQLite safe backup failed for %s: %s", src, exc)
+        dst.unlink(missing_ok=True)
+        return False
 
 
 # ---------------------------------------------------------------------------

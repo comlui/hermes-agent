@@ -1136,9 +1136,30 @@ class TestQuickSnapshot:
 
         conn = sqlite3.connect(str(db_copy))
         rows = conn.execute("SELECT * FROM sessions").fetchall()
+        quick_check = conn.execute("PRAGMA quick_check").fetchone()[0]
         conn.close()
+        assert quick_check == "ok"
         assert len(rows) == 1
         assert rows[0] == ("s1", "hello world")
+
+    def test_state_db_snapshot_fails_closed_without_raw_copy(self, tmp_path, monkeypatch):
+        from hermes_cli import backup
+
+        src = tmp_path / "state.db"
+        dst = tmp_path / "snapshot.db"
+        src.write_bytes(b"not actually used")
+
+        def fail_connect(*args, **kwargs):
+            raise sqlite3.DatabaseError("cannot open source")
+
+        def raw_copy_forbidden(*args, **kwargs):  # pragma: no cover - should never run
+            raise AssertionError("raw copy fallback must not be used for SQLite databases")
+
+        monkeypatch.setattr(backup.sqlite3, "connect", fail_connect)
+        monkeypatch.setattr(backup.shutil, "copy2", raw_copy_forbidden)
+
+        assert backup._safe_copy_db(src, dst) is False
+        assert not dst.exists()
 
     def test_copies_nested_files(self, hermes_home):
         from hermes_cli.backup import create_quick_snapshot
